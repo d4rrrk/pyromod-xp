@@ -6,6 +6,8 @@ docker-compose.yml
 .env
 node_modules
 userData
+exclusions
+*.enc
 **/*.sqlite*
 *.sqlite*
 *.zip

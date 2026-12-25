@@ -1,16 +1,25 @@
 const fs = require("fs");
 const path = require("path");
-const Database = require("better-sqlite3");
+const dotenv = require("dotenv");
+const Database = require("better-sqlite3-multiple-ciphers");
 
-// Path to the SQLite database created by the bot (same default as src/db.ts)
+dotenv.config({ quiet: true });
+
+// Path to the encrypted SQLite database created by the bot (same default as src/db.ts)
 const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), "userData", "pyromodxp.sqlite");
+const rawKey = process.env.DB_ENCRYPTION_KEY;
 
+if (!rawKey || !/^[0-9a-fA-F]{64}$/.test(rawKey)) {
+    console.error("❌ DB_ENCRYPTION_KEY is missing or invalid (expected 64 hex characters).");
+    process.exit(1);
+}
 if (!fs.existsSync(DB_PATH)) {
     console.error(`❌ Database not found at ${DB_PATH}. Start the bot once (or run "npm run migrate") first.`);
     process.exit(1);
 }
 
 const db = new Database(DB_PATH);
+db.pragma(`key = "x'${rawKey.toLowerCase()}'"`);
 
 try {
     // NEW LOGIC: Only add levels if their level is strictly greater than 5

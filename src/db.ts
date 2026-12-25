@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import Database from "better-sqlite3";
+import Database from "better-sqlite3-multiple-ciphers";
 
 export interface UserData {
   id: string;
@@ -22,9 +22,78 @@ export const userDataDir = path.join(projectRoot, "userData");
 export const exclusionsDir = path.join(projectRoot, "exclusions");
 export const DB_PATH = process.env.DB_PATH || path.join(userDataDir, "pyromodxp.sqlite");
 
+// Full-database encryption (SQLite3MultipleCiphers, ChaCha20). The key must be a
+// 32-byte value encoded as 64 hex characters and is supplied via the environment
+// (never committed or stored next to the database).
+const rawEncryptionKey = process.env.DB_ENCRYPTION_KEY;
+if (!rawEncryptionKey || !/^[0-9a-fA-F]{64}$/.test(rawEncryptionKey)) {
+  throw new Error(
+    "DB_ENCRYPTION_KEY is missing or invalid. It must be a 64-character hex string (32 random bytes). " +
+      'Generate one with: node -e "console.log(require(\'crypto\').randomBytes(32).toString(\'hex\'))"'
+  );
+}
+const dbEncryptionKey = rawEncryptionKey.toLowerCase();
+const dbKeyPragma = `key = "x'${dbEncryptionKey}'"`;
+
 fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
 
+function isPlaintextSqliteFile(filePath: string): boolean {
+  try {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const header = Buffer.alloc(16);
+      const bytesRead = fs.readSync(fd, header, 0, 16, 0);
+      return bytesRead === 16 && header.toString("latin1") === "SQLite format 3\u0000";
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * If an existing, unencrypted database is found (e.g. one created before
+ * encryption was added), encrypt it in place with the configured key.
+ */
+function encryptPlaintextDatabaseIfNeeded(): void {
+  if (!fs.existsSync(DB_PATH) || !isPlaintextSqliteFile(DB_PATH)) return;
+
+  console.log(`[db] Found unencrypted SQLite database at ${DB_PATH}; encrypting it in place...`);
+  const plainDb = new Database(DB_PATH);
+  try {
+    // Fold any WAL content into the main file so everything gets encrypted
+    plainDb.pragma("wal_checkpoint(TRUNCATE)");
+    plainDb.pragma("journal_mode = DELETE");
+    plainDb.pragma(`rekey = "x'${dbEncryptionKey}'"`);
+  } finally {
+    plainDb.close();
+  }
+
+  // Clean up any leftover plaintext journal files
+  for (const suffix of ["-wal", "-shm"]) {
+    const journalPath = `${DB_PATH}${suffix}`;
+    if (fs.existsSync(journalPath)) fs.unlinkSync(journalPath);
+  }
+
+  if (!isPlaintextSqliteFile(DB_PATH)) {
+    console.log("[db] Existing database encrypted successfully.");
+  }
+}
+
+encryptPlaintextDatabaseIfNeeded();
+
 export const db = new Database(DB_PATH);
+// PRAGMA key must be the first operation on the connection
+db.pragma(dbKeyPragma);
+try {
+  db.prepare("SELECT COUNT(*) AS count FROM sqlite_master").get();
+} catch (error) {
+  db.close();
+  throw new Error(
+    `Failed to open encrypted database at ${DB_PATH}. Is DB_ENCRYPTION_KEY correct? (${(error as Error).message})`
+  );
+}
 db.pragma("journal_mode = WAL");
 db.pragma("synchronous = NORMAL");
 db.pragma("busy_timeout = 5000");

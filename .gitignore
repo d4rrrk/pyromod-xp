@@ -1,8 +1,9 @@
 node_modules/
 build/
 .env
-*.sqlite
-*.sqlite-wal
-*.sqlite-shm
-userData/*.sqlite*
+*.sqlite*
+userData/
+exclusions/
 userData.zip
+legacy-backup*
+*.enc
