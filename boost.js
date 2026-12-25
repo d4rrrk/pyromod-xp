@@ -1,51 +1,33 @@
-const fs = require('fs/promises');
-const path = require('path');
+const fs = require("fs");
+const path = require("path");
+const Database = require("better-sqlite3");
 
-// Set this to the directory where your JSON files are stored
-const DATA_DIR = './userData'; 
+// Path to the SQLite database created by the bot (same default as src/db.ts)
+const DB_PATH = process.env.DB_PATH || path.join(process.cwd(), "userData", "pyromodxp.sqlite");
 
-async function revertLevels() {
-    try {
-        const files = await fs.readdir(DATA_DIR);
-        let processedCount = 0;
-        let skippedCount = 0;
-
-        for (const file of files) {
-            if (path.extname(file) === '.json') {
-                const filePath = path.join(DATA_DIR, file);
-
-                try {
-                    const rawData = await fs.readFile(filePath, 'utf8');
-                    const userData = JSON.parse(rawData);
-
-                    // Ensure the level property exists
-                    if (typeof userData.level === 'number') {
-                        
-                        // NEW LOGIC: Only subtract if their level is strictly greater than 5
-                        if (userData.level > 5) {
-                            userData.level += 3; 
-
-                            await fs.writeFile(filePath, JSON.stringify(userData, null, 4));
-                            console.log(`✅ Updated ${file} -> New Level: ${userData.level}`);
-                            processedCount++;
-                        } else {
-                            // If they are 5 or below, skip them and log it
-                            console.log(`⏩ Skipped ${file}: Level is ${userData.level} (5 or below).`);
-                            skippedCount++;
-                        }
-
-                    } else {
-                        console.log(`⚠️ Skipped ${file}: No 'level' property found.`);
-                    }
-                } catch (err) {
-                    console.error(`❌ Error parsing or writing to ${file}:`, err.message);
-                }
-            }
-        }
-        console.log(`\n🎉 Finished processing! Reverted ${processedCount} users. Skipped ${skippedCount} low-level users.`);
-    } catch (err) {
-        console.error('Fatal Error reading the directory:', err.message);
-    }
+if (!fs.existsSync(DB_PATH)) {
+    console.error(`❌ Database not found at ${DB_PATH}. Start the bot once (or run "npm run migrate") first.`);
+    process.exit(1);
 }
 
-revertLevels();
+const db = new Database(DB_PATH);
+
+try {
+    // NEW LOGIC: Only add levels if their level is strictly greater than 5
+    const update = db.prepare("UPDATE users SET level = level + 3 WHERE level > 5");
+    const updateAll = db.transaction(() => update.run());
+
+    const before = db.prepare("SELECT COUNT(*) AS count FROM users").get().count;
+    const skipped = db.prepare("SELECT COUNT(*) AS count FROM users WHERE level <= 5").get().count;
+    const info = updateAll();
+    const processed = info.changes;
+
+    console.log(`✅ Updated ${processed} users (+3 levels).`);
+    console.log(`⏩ Skipped ${skipped} users at level 5 or below.`);
+    console.log(`\n🎉 Finished processing! Reverted ${processed} users out of ${before}. Skipped ${skipped} low-level users.`);
+} catch (err) {
+    console.error("❌ Failed to update levels:", err.message);
+    process.exitCode = 1;
+} finally {
+    db.close();
+}

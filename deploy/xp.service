@@ -1,0 +1,17 @@
+[Unit]
+Description=PyroMod XP Discord Bot (Docker Compose)
+Wants=network-online.target docker.service
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/d4rk/xp-pyromod
+ExecStart=/usr/bin/docker compose -p pyromod-xp up --build --remove-orphans
+ExecStop=/usr/bin/docker compose -p pyromod-xp down
+Restart=always
+RestartSec=15
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target

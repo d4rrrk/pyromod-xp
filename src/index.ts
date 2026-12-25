@@ -1,10 +1,21 @@
-import { Client, ChannelType, GuildChannel, BaseInteraction, TextChannel, ChatInputCommandInteraction, ThreadChannel, EmbedBuilder, User, VoiceState, MessageFlags } from "discord.js";
+import { Client, ChannelType, GuildChannel, BaseInteraction, TextChannel, ChatInputCommandInteraction, ThreadChannel, EmbedBuilder, User, VoiceState, MessageFlags, IntentsBitField } from "discord.js";
 import { GatewayIntentBits } from "discord-api-types/v10";
-const fs = require("fs");
-const path = require("path");
+import {
+  UserData,
+  getAllUsers,
+  getUser,
+  getUserRank,
+  addXP,
+  setUserLevel,
+  saveUserProgress,
+  getLeaderboardUsers,
+  saveRanks,
+  addExcludedUserIds,
+  closeDatabase,
+} from "./db";
 const dotenv = require('dotenv');
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 const guildId = process.env.GUILD_ID as string;
 const clientId = process.env.CLIENT_ID as string;
@@ -25,6 +36,18 @@ const boosterRole = '879208362615660605';
 const memberRole = '991035937544896572';
 const twitchRole = '1336122168706207784';
 
+// Non-privileged intents. GuildMembers is added later at login only if Discord
+// has approved the privileged Server Members Intent for this application.
+const baseIntents =
+  GatewayIntentBits.GuildModeration |
+  GatewayIntentBits.GuildIntegrations |
+  GatewayIntentBits.GuildMessageReactions |
+  GatewayIntentBits.GuildMessageTyping |
+  GatewayIntentBits.GuildMessages |
+  GatewayIntentBits.GuildWebhooks |
+  GatewayIntentBits.Guilds |
+  GatewayIntentBits.GuildVoiceStates;
+
 const client = new Client({
   allowedMentions: {
     parse: [],
@@ -32,16 +55,7 @@ const client = new Client({
     roles: [],
     users: [],
   },
-  intents: 0 |
-    GatewayIntentBits.GuildModeration |
-    GatewayIntentBits.GuildIntegrations |
-    GatewayIntentBits.GuildMessageReactions |
-    GatewayIntentBits.GuildMessageTyping |
-    GatewayIntentBits.GuildMessages |
-    GatewayIntentBits.GuildWebhooks |
-    GatewayIntentBits.Guilds |
-    GatewayIntentBits.GuildVoiceStates |
-    0,
+  intents: baseIntents,
 });
 
 function isChannelPartOfStaffCategory(channel: GuildChannel): boolean {
@@ -58,42 +72,19 @@ function isInteractionOutsideStaffCategory(interaction: BaseInteraction): boolea
   return interaction.channel ? !isChannelPartOfStaffCategory(interaction.channel as GuildChannel) : false;
 }
 
-interface UserData {
-  id: string;
-  xp: number;
-  level: number;
-  rank: number;
-}
-
-async function getUserArray() {
-  const userDataDir = path.join(process.cwd(), "userData");
-  let userArray: UserData[] = [];
-
-  // read all files in the userData directory
-  const files = fs.readdirSync(userDataDir);
-
-  // loop through each file and log the contents
-  files.forEach((file: string) => {
-    if (file.endsWith(".json")) { // Check if the file is a JSON file
-      const data: UserData = JSON.parse(fs.readFileSync(path.join(userDataDir, file), "utf8"));
-      userArray.push(data);
-    }
-  });
-  return userArray;
-}
-
 const COMMAND_exclusions = async (interaction: ChatInputCommandInteraction) => {
   if (!interaction.guild) {
-    interaction.reply({ content: "This command must be used in a server!", flags: MessageFlags.Ephemeral });
+    await interaction.reply({ content: "This command must be used in a server!", flags: MessageFlags.Ephemeral });
     return;
   }
 
-  if (interaction && interaction.member?.user.id !== "492041819446575115") {
-    interaction.reply({ 
+  if (interaction.member?.user.id !== "492041819446575115") {
+    await interaction.reply({
       content: "You don't have permission to use this command.",
-       flags: MessageFlags.Ephemeral 
+      flags: MessageFlags.Ephemeral
     });
-  };
+    return;
+  }
 
   // staff IDs to filter (mod leaderboard)
   const TARGET_ROLE_IDS = [
@@ -101,13 +92,6 @@ const COMMAND_exclusions = async (interaction: ChatInputCommandInteraction) => {
     "885733761134759957", // Other Staff
     "897673280369090602", // Brainlet
   ];
-
-  const exclusionsFolderPath = path.join(process.cwd(), "exclusions");
-
-  // exclusions folder for mod leaderboard
-  if (!fs.existsSync(exclusionsFolderPath)) {
-    fs.mkdirSync(exclusionsFolderPath);
-  }
 
   // fetch all members from the guild
   const members = await interaction.guild.members.fetch();
@@ -117,16 +101,11 @@ const COMMAND_exclusions = async (interaction: ChatInputCommandInteraction) => {
     TARGET_ROLE_IDS.some(roleId => member.roles.cache.has(roleId))
   );
 
-  // create empty JSON files for each filtered user
-  filteredMembers.forEach(member => {
-    const userFilePath = path.join(exclusionsFolderPath, `${member.id}.json`);
-    if (!fs.existsSync(userFilePath)) {
-      fs.writeFileSync(userFilePath, JSON.stringify({}, null, 2)); // Create empty JSON
-    }
-  });
+  // add them to the exclusions table (used by the mod leaderboard)
+  const added = addExcludedUserIds([...filteredMembers.keys()]);
 
-  interaction.reply({
-    content: `✅ Generated ${filteredMembers.size} exclusion files in the "exclusions" folder!`,
+  await interaction.reply({
+    content: `✅ Added ${filteredMembers.size} staff members to the exclusion list (${added} new).`,
   });
 };
 
@@ -143,40 +122,17 @@ const COMMAND_leaderboard = async (interaction: ChatInputCommandInteraction) => 
     }
   }
 
-  // defer reply for time to fetch files
+  // defer reply for time to fetch data
   await interaction.deferReply();
 
-  const rankArray = await getUserArray();
+  // users not in the exclusions table, sorted by level desc then XP desc
+  const filteredRankArray = getLeaderboardUsers({ onlyExcluded: false });
 
-  // exclusions folder
-  const exclusionsFolderPath = path.join(process.cwd(), "exclusions");
-
-  // exclusions folder exists
-  if (!fs.existsSync(exclusionsFolderPath)) {
-    fs.mkdirSync(exclusionsFolderPath);
-  }
-
-  // get excluded user IDs from the filenames in exclusions
-  const excludedUserIds = fs.readdirSync(exclusionsFolderPath)
-    .map((file: string) => file.replace(".json", "")); // Convert file names back into user IDs
-
-  // filter out users present in the exclusions folder
-  const filteredRankArray = rankArray.filter((user: UserData) => !excludedUserIds.includes(user.id));
-
-  // sort the filtered array by level in descending order, using XP as a tiebreaker
-  filteredRankArray.sort((a: UserData, b: UserData) => b.level - a.level || b.xp - a.xp);
-
-  // assign ranks
+  // assign and persist ranks
   filteredRankArray.forEach((user: UserData, index: number) => {
     user.rank = index + 1;
-
-    const userFilePath = path.join(__dirname, "userData", `${user.id}.json`);
-    if (fs.existsSync(userFilePath)) {
-      const userData = JSON.parse(fs.readFileSync(userFilePath, "utf8"));
-      userData.rank = user.rank;
-      fs.writeFileSync(userFilePath, JSON.stringify(userData, null, 2));
-    }
   });
+  saveRanks(filteredRankArray.map((user) => ({ id: user.id, rank: user.rank as number })));
 
   // create leaderboard content
   const topThree = filteredRankArray.slice(0, 3);
@@ -225,37 +181,14 @@ const COMMAND_modleaderboard = async (interaction: ChatInputCommandInteraction) 
     }
   }
 
-  const rankArray = await getUserArray();
+  // only users in the exclusions table, sorted by level desc then XP desc
+  const filteredRankArray = getLeaderboardUsers({ onlyExcluded: true });
 
-  // exclusions folder
-  const exclusionsFolderPath = path.join(process.cwd(), "exclusions");
-
-  // exclusions folder exists
-  if (!fs.existsSync(exclusionsFolderPath)) {
-    fs.mkdirSync(exclusionsFolderPath);
-  }
-
-  // get filtered user IDs in exclusions
-  const includedUserIds = fs.readdirSync(exclusionsFolderPath)
-    .map((file: string) => file.replace(".json", "")); // Convert filenames to user IDs
-
-  // filter to only include users in exclusions (mods only leaderboard)
-  const filteredRankArray = rankArray.filter((user: UserData) => includedUserIds.includes(user.id));
-
-  // sort the filtered array by level in descending order, using XP as a tiebreaker
-  filteredRankArray.sort((a: UserData, b: UserData) => b.level - a.level || b.xp - a.xp);
-
-  // assign ranks
+  // assign and persist ranks
   filteredRankArray.forEach((user: UserData, index: number) => {
     user.rank = index + 1;
-
-    const userFilePath = path.join(__dirname, "userData", `${user.id}.json`);
-    if (fs.existsSync(userFilePath)) {
-      const userData = JSON.parse(fs.readFileSync(userFilePath, "utf8"));
-      userData.rank = user.rank;
-      fs.writeFileSync(userFilePath, JSON.stringify(userData, null, 2));
-    }
   });
+  saveRanks(filteredRankArray.map((user) => ({ id: user.id, rank: user.rank as number })));
 
   // create leaderboard content
   const topThree = filteredRankArray.slice(0, 3);
@@ -308,7 +241,7 @@ const COMMAND_givexp = async (interaction: ChatInputCommandInteraction) => {
 
   await updateXP(userId, amount);
 
-  interaction.reply({
+  await interaction.reply({
     content: `Successfully gave ${amount} XP for user <@${userId}>.`,
     ephemeral: false
   });
@@ -330,57 +263,15 @@ const COMMAND_setlevel = async (interaction: ChatInputCommandInteraction) => {
   const userId = interaction.options.getString('userid', true);
   const level = interaction.options.getInteger('level', true);
 
-  const userDataDir = "./userData";
-  const userDataFile = path.join(userDataDir, `${userId}.json`);
-
-  let userData;
-  if (!fs.existsSync(userDataFile)) {
-    userData = {
-      id: userId,
-      xp: 0,
-      level: level,
-      rank: null,
-    };
-  } else {
-    userData = JSON.parse(fs.readFileSync(userDataFile, "utf8"));
-    userData.level = level;
-  }
-
-  fs.writeFileSync(userDataFile, JSON.stringify(userData, null, 2));
+  // create the user with the given level if needed, otherwise update their level
+  setUserLevel(userId, level);
   await updateLevel(userId);
 
-  interaction.reply({
+  await interaction.reply({
     content: `Successfully set Level ${level} for user <@${userId}>.`,
     ephemeral: false
   });
 };
-
-function getLevelData(userId: string): Promise<UserData | null> {
-  return new Promise((resolve, reject) => {
-    const filePath = path.join(process.cwd(), `./userData/${userId}.json`);
-    fs.readFile(filePath, "utf8", (err: any, data: any) => {
-      if (err) {
-        if (err.code === "ENOENT") {
-          resolve(null); // return null if the file does not exist
-        } else {
-          reject(err); // reject the promise for other errors
-        }
-      } else {
-        try {
-          const userData: UserData = JSON.parse(data); // use the UserData interface here
-          resolve({
-            id: userId,
-            level: userData.level,
-            xp: userData.xp,
-            rank: 0, // placeholder rank to be calculated later
-          });
-        } catch (parseError) {
-          reject(parseError); // reject if JSON parsing fails
-        }
-      }
-    });
-  });
-}
 
 const COMMAND_level = async (interaction: ChatInputCommandInteraction) => {
   if (interaction && interaction.channel) {
@@ -401,23 +292,12 @@ const COMMAND_level = async (interaction: ChatInputCommandInteraction) => {
   const targetUser = interaction.options.getUser("user") || interaction.user;
   const targetUserId = targetUser.id;
 
-  // fetch all user data to determine ranks
-  const allUsers = await getUserArray();
-  allUsers.sort((a, b) => b.level - a.level || b.xp - a.xp); // sort by level and XP
-
-  // determine the rank for the target user
-  let userRank = 0;
-  allUsers.forEach((user, index) => {
-    if (user.id === targetUserId) {
-      userRank = index + 1; // Rank starts at 1
-    }
-  });
-
-  // fetch the target user's specific data
-  const userData = await getLevelData(targetUserId);
+  // fetch the target user's data and rank (across all tracked users)
+  const userData = getUser(targetUserId);
+  const userRank = getUserRank(targetUserId);
 
   if (!userData) {
-    interaction.editReply({
+    await interaction.editReply({
       content: `${
         targetUser === interaction.user
           ? "You have no level data yet. Start interacting to gain XP!"
@@ -446,35 +326,14 @@ const COMMAND_level = async (interaction: ChatInputCommandInteraction) => {
   };
 
   // reply with the embed
-  interaction.editReply({
+  await interaction.editReply({
     embeds: [embed],
   });
 };
 
 async function updateXP(userId: string, amount: number) {
-  const userDataDir = "./userData";
-  const userDataFile = path.join(userDataDir, `${userId}.json`);
-
-  let userData;
-
-  // check if the user file exists, and if not, create it with default values
-  if (!fs.existsSync(userDataFile)) {
-    userData = {
-      id: userId,
-      xp: 0,
-      level: 1,
-      rank: null,
-    };
-  } else {
-    // read existing data
-    userData = JSON.parse(fs.readFileSync(userDataFile, "utf8"));
-  }
-
-  // update XP
-  userData.xp += amount;
-
-  // write updated data back to the file
-  fs.writeFileSync(userDataFile, JSON.stringify(userData, null, 2));
+  // add XP, creating the user with level 1 / 0 XP first if they don't exist yet
+  addXP(userId, amount);
 }
 
 interface Milestone {
@@ -497,6 +356,18 @@ const milestones: Milestone[] = [
   { level: '100', id: '1353900481961000971' },
 ];
 
+/** Returns the highest milestone role the given level qualifies for. */
+function getMilestoneForLevel(level: number): Milestone | undefined {
+  let best: Milestone | undefined;
+  for (const milestone of milestones) {
+    const milestoneLevel = parseInt(milestone.level, 10);
+    if (milestoneLevel <= level && (!best || milestoneLevel > parseInt(best.level, 10))) {
+      best = milestone;
+    }
+  }
+  return best;
+}
+
 async function assignRole(userId: string, milestoneId: string, previousMilestoneId: any, guild: any) {
   const member = await guild.members.fetch(userId);
 
@@ -513,20 +384,20 @@ async function assignRole(userId: string, milestoneId: string, previousMilestone
 
 
 async function updateLevel(userId: string) {
-  const userDataDir = "./userData";
-  const userDataFile = path.join(userDataDir, `${userId}.json`);
-
-  let userData;
-  userData = JSON.parse(fs.readFileSync(userDataFile, "utf8"));
+  const userData = getUser(userId);
+  if (!userData) return;
 
   // calculate next level XP
-  const nextLevelXp = userData.level * 100;
+  const nextLevelXp = (userData.level ?? 1) * 100;
 
   // level-up logic
   if (userData.xp >= nextLevelXp) {
     userData.level++;
     userData.xp = 0; // Reset XP after leveling up
   }
+
+  // persist level/XP changes (rank is left untouched)
+  saveUserProgress(userData.id, userData.xp, userData.level);
 
   // milestone roles assignment
   const guild = client.guilds.cache.get(guildId);
@@ -536,51 +407,56 @@ async function updateLevel(userId: string) {
   }
 
   const milestone = milestones.find(m => parseInt(m.level) === userData.level);
-  const previousMilestone5 = milestones.find(m => parseInt(m.level) === userData.level - 5);
-  const previousMilestone10 = milestones.find(m => parseInt(m.level) === userData.level - 10)
+  if (!milestone) return;
 
-  switch (milestone) {
-    case milestones[0]: // level 5
-      assignRole(userId, milestone.id, null, guild);
-      break;
-    case milestones[1]: // level 10
-      assignRole(userId, milestone.id, previousMilestone5 ? previousMilestone5.id : null, guild);
-      break;
-    case milestones[2]: // level 15
-      assignRole(userId, milestone.id, previousMilestone5 ? previousMilestone5.id : null, guild);
-      break;
-    case milestones[3]: // level 20
-      assignRole(userId, milestone.id, previousMilestone5 ? previousMilestone5.id : null, guild);
-      break;
-    case milestones[4]: // level 30
-      assignRole(userId, milestone.id, previousMilestone10 ? previousMilestone10.id : null, guild);
-      break;
-    case milestones[5]: // level 40
-      assignRole(userId, milestone.id, previousMilestone10 ? previousMilestone10.id : null, guild);
-      break;
-    case milestones[6]: // level 50
-      assignRole(userId, milestone.id, previousMilestone10 ? previousMilestone10.id : null, guild);
-      break;
-    case milestones[7]: // level 60
-      assignRole(userId, milestone.id, previousMilestone10 ? previousMilestone10.id : null, guild);
-      break;
-    case milestones[8]: // level 70
-      assignRole(userId, milestone.id, previousMilestone10 ? previousMilestone10.id : null, guild);
-      break;
-    case milestones[9]: // level 80
-      assignRole(userId, milestone.id, previousMilestone10 ? previousMilestone10.id : null, guild);
-      break;
-    case milestones[10]: // level 90
-      assignRole(userId, milestone.id, previousMilestone10 ? previousMilestone10.id : null, guild);
-      break;
-    case milestones[11]: // level 100
-      assignRole(userId, milestone.id, previousMilestone10 ? previousMilestone10.id : null, guild);
-      break;
-    default:
-      break;
+  const previousMilestone5 = milestones.find(m => parseInt(m.level) === userData.level - 5);
+  const previousMilestone10 = milestones.find(m => parseInt(m.level) === userData.level - 10);
+
+  let previousMilestoneId: string | null = null;
+  if (milestone !== milestones[0]) {
+    const previousMilestone =
+      milestone === milestones[1] || milestone === milestones[2] || milestone === milestones[3]
+        ? previousMilestone5
+        : previousMilestone10;
+    previousMilestoneId = previousMilestone ? previousMilestone.id : null;
   }
-  fs.writeFileSync(userDataFile, JSON.stringify(userData, null, 2));
+
+  try {
+    await assignRole(userId, milestone.id, previousMilestoneId, guild);
+  } catch (error) {
+    console.error(`Failed to update milestone roles for user ${userId}:`, error);
+  }
 }
+
+// Restore the milestone role a member has earned when they (re)join the server
+client.on("guildMemberAdd", async (member) => {
+  if (member.guild.id !== guildId) return;
+
+  try {
+    const userData = getUser(member.id);
+    if (!userData) return;
+
+    const milestone = getMilestoneForLevel(userData.level);
+    if (!milestone) return;
+
+    // Give them the role for their current tier if they don't already have it
+    if (!member.roles.cache.has(milestone.id)) {
+      await member.roles.add(milestone.id);
+    }
+
+    // Remove any lower milestone roles so they only keep the tier they've earned
+    const targetLevel = parseInt(milestone.level, 10);
+    const lowerRoleIds = milestones
+      .filter(m => parseInt(m.level, 10) < targetLevel)
+      .map(m => m.id)
+      .filter(roleId => member.roles.cache.has(roleId));
+    if (lowerRoleIds.length > 0) {
+      await member.roles.remove(lowerRoleIds);
+    }
+  } catch (error) {
+    console.error(`Failed to restore milestone role for user ${member.id}:`, error);
+  }
+});
 
 const cooldowns = new Map()
 
@@ -598,11 +474,11 @@ client.on("messageCreate", async (message) => {
   }
   
   if (message.member?.roles.cache.has(boosterRole) || message.member?.roles.cache.has(memberRole) || message.member?.roles.cache.has(twitchRole)) {
-    updateXP(message.author.id, boosterAmount)
-    updateLevel(message.author.id)
+    await updateXP(message.author.id, boosterAmount);
+    await updateLevel(message.author.id);
   } else {
-    updateXP(message.author.id, xpAmount)
-    updateLevel(message.author.id)
+    await updateXP(message.author.id, xpAmount);
+    await updateLevel(message.author.id);
   }
   cooldowns.set(message.author.id, Date.now());
 });
@@ -620,7 +496,7 @@ client.on("voiceStateUpdate", async (oldState: VoiceState, newState: VoiceState)
     if (stateMember.roles.cache.has(restrictedRoleId)) return;
 
     if (!voiceTimers.has(userId)) {
-      const timer = setInterval(() => {
+      const timer = setInterval(async () => {
         const currentMember = newState.guild.members.cache.get(userId);
         
         if (
@@ -633,11 +509,11 @@ client.on("voiceStateUpdate", async (oldState: VoiceState, newState: VoiceState)
         }
 
         if (currentMember.roles.cache.has(boosterRole) || currentMember.roles.cache.has(memberRole) || currentMember.roles.cache.has(twitchRole)) {
-          updateXP(userId, 60);
-          updateLevel(userId);
+          await updateXP(userId, 60);
+          await updateLevel(userId);
         } else {
-          updateXP(userId, 30);
-          updateLevel(userId);
+          await updateXP(userId, 30);
+          await updateLevel(userId);
         }
       }, 60000 * 15);
       voiceTimers.set(userId, timer);
@@ -702,20 +578,67 @@ client.on("interactionCreate", async (interaction) => {
 });
 
 // When bot is ready
-client.on("ready", async () => {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-
-  const dataFolder = './userData';
-
-  if (!fs.existsSync(dataFolder)) {
-    fs.mkdirSync(dataFolder);
-    console.log('created data folder');
-  } else {
-    console.log(`${client.user?.username} is ready`);
-    return
-  }
+(client as any).once("clientReady", () => {
   console.log(`${client.user?.username} is ready.`);
 });
 
-// Login
-client.login(token);
+// Close the SQLite database cleanly on shutdown
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => {
+    closeDatabase();
+    process.exit(0);
+  });
+}
+
+// The Server Members Intent is privileged. Check the application's flags first so we
+// only request it when Discord has approved it (or when forced via env); otherwise the
+// bot logs in without it and join-role restore stays inactive until approval.
+async function hasGuildMembersIntentAccess(): Promise<boolean> {
+  if (String(process.env.FORCE_GUILD_MEMBERS_INTENT).toLowerCase() === "true") {
+    return true;
+  }
+
+  try {
+    const response = await fetch("https://discord.com/api/v10/applications/@me", {
+      headers: { Authorization: `Bot ${token}` },
+    });
+    if (!response.ok) {
+      console.warn(
+        `[bot] Could not check Server Members Intent approval (HTTP ${response.status}); running without it.`
+      );
+      return false;
+    }
+    const application = (await response.json()) as { flags?: number };
+    const flags = Number(application.flags ?? 0);
+    const gatewayGuildMembers = 1 << 14;
+    const gatewayGuildMembersLimited = 1 << 15;
+    return (flags & (gatewayGuildMembers | gatewayGuildMembersLimited)) !== 0;
+  } catch (error) {
+    console.warn(
+      "[bot] Could not check Server Members Intent approval; running without it:",
+      error instanceof Error ? error.message : error
+    );
+    return false;
+  }
+}
+
+async function startBot(): Promise<void> {
+  if (await hasGuildMembersIntentAccess()) {
+    (client.options as any).intents = new IntentsBitField(
+      baseIntents | GatewayIntentBits.GuildMembers
+    ).freeze();
+    console.log("[bot] Server Members Intent approved - join-role restore is active.");
+  } else {
+    console.warn(
+      "[bot] Server Members Intent is not approved for this application yet. Running without it; " +
+        "join-role restore will activate automatically once Discord approves the intent (restart the bot afterwards)."
+    );
+  }
+
+  await client.login(token);
+}
+
+startBot().catch((error) => {
+  console.error("Failed to log in to Discord:", error);
+  process.exit(1);
+});

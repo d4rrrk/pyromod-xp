@@ -1,5 +1,11 @@
 build
 .git
+.github
 Dockerfile
 docker-compose.yml
 .env
+node_modules
+userData
+**/*.sqlite*
+*.sqlite*
+*.zip

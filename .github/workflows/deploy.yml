@@ -5,6 +5,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: deploy-pyromod-xp
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: [self-hosted, pi]
@@ -12,11 +16,37 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Copy env file
-        run: cp /home/d4rk/xp-pyromod/.env .env
+      - name: Sync repository to /home/d4rk/xp-pyromod
+        run: |
+          rsync -a --delete \
+            --exclude '.git/' \
+            --exclude '.env' \
+            --exclude 'userData/' \
+            --exclude 'userData.zip' \
+            --exclude 'node_modules/' \
+            --exclude 'build/' \
+            ./ /home/d4rk/xp-pyromod/
 
-      - name: Build and deploy
-        run: docker compose -p pyromod-xp up -d --build
+      - name: Restart xp.service (builds image and starts container)
+        run: sudo systemctl restart xp.service
 
-      - name: Verify container is running
-        run: docker ps --filter name=pyromod-xp --format "{{.Names}} {{.Status}}"
+      - name: Wait for container to be running
+        run: |
+          for i in $(seq 1 90); do
+            status=$(docker inspect -f '{{.State.Status}}' pyromod-xp 2>/dev/null || echo missing)
+            if [ "$status" = "running" ]; then
+              sleep 5
+              if [ "$(docker inspect -f '{{.State.Status}}' pyromod-xp)" = "running" ]; then
+                break
+              fi
+            fi
+            sleep 5
+          done
+          docker ps --filter name=pyromod-xp --format "{{.Names}} {{.Status}}"
+          docker logs pyromod-xp --tail 40
+          test "$(docker inspect -f '{{.State.Status}}' pyromod-xp)" = "running"
+
+      - name: Verify systemd service
+        run: |
+          systemctl is-active --quiet xp.service
+          systemctl --no-pager --full status xp.service | head -15

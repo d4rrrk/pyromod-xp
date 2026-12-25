@@ -2,11 +2,10 @@ import { SlashCommandBuilder, SlashCommandUserOption, SlashCommandStringOption }
 import { Routes, PermissionFlagsBits } from 'discord-api-types/v10';
 const dotenv = require('dotenv');
 
-dotenv.config();
+dotenv.config({ quiet: true });
 
 const clientId = process.env.CLIENT_ID;
 const token = process.env.BOT_TOKEN
-
 
 if (!clientId) throw new Error("Client ID not defined in .env");
 if (!token) throw new Error("Bot Token not defined in .env");

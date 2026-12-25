@@ -1,0 +1,8 @@
+node_modules/
+build/
+.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+userData/*.sqlite*
+userData.zip
